@@ -1,3 +1,4 @@
+import { RowWindow } from "./RowWindow";
 import type { HeadingItem } from "../model/HeadingItem";
 import type { GlideOutlineSettings } from "../settings";
 import {
@@ -298,7 +299,7 @@ export interface ActiveFollowDiagnostics {
 	frameCount: number;
 	scrollMutationCount: number;
 	noMutationCount: number;
-	lastCoordinateSource: "offset-chain" | "rect" | "";
+	lastCoordinateSource: "offset-chain" | "rect" | "estimated" | "";
 	lastRowContentCenter: number;
 	lastPlayheadY: number;
 	lastTargetScrollTop: number;
@@ -434,6 +435,11 @@ export class GlideOutlineView {
 	private readonly cardResizeObserver: ResizeObserver | null = null;
 	private itemRecords = new Map<string, ItemRecord>();
 	private items: readonly HeadingItem[] = [];
+	private rows: RowWindow | null = null;
+	private readonly rowIndex = new Map<string, number>();
+	private modelStyle = "";
+	private rendered: readonly HeadingItem[] = [];
+	private virtualMaxHeight = 0;
 	private activeKey: string | null = null;
 	private followEnabled = true;
 	private metricsScheduled = false;
@@ -469,6 +475,7 @@ export class GlideOutlineView {
 		perf?.count("overflowScrollEventCount");
 		// A scroll cannot change the scroll box's size — trust the cache.
 		this.evaluateOverflowState(false);
+		this.refreshWindow();
 		if (measureDeep && perf) {
 			perf.addPhaseSample("viewOverflowHandler", this.now() - start);
 		}
@@ -556,7 +563,7 @@ export class GlideOutlineView {
 		noMutationCount: 0,
 		rectFallbackCount: 0,
 		maxOffsetChainDepth: 0,
-		lastCoordinateSource: "" as "offset-chain" | "rect" | "",
+		lastCoordinateSource: "" as "offset-chain" | "rect" | "estimated" | "",
 		lastRowContentCenter: Number.NaN,
 		lastPlayheadY: Number.NaN,
 		lastTargetScrollTop: Number.NaN,
@@ -607,6 +614,19 @@ export class GlideOutlineView {
 
 		this.listEl = this.dom.createEl("nav");
 		this.listEl.className = "glide-outline-list";
+		this.listEl.addEventListener("keydown", event => {
+			if (!this.rows || event.key !== "Tab" || event.ctrlKey || event.altKey || event.metaKey) return;
+			const current = this.doc.activeElement;
+			if (current?.tagName !== "BUTTON" || (!event.shiftKey && current.querySelector("a[href]"))) return;
+			const index = this.rowIndex.get(current.getAttribute("data-key") ?? "");
+			if (index === undefined) return;
+			const next = index + (event.shiftKey ? -1 : 1);
+			if (next < 0 || next >= this.items.length || this.itemRecords.has(this.items[next].key)) return;
+			event.preventDefault();
+			this.viewportEl.scrollTop = Math.max(0, this.rows.top(next) - this.viewportEl.clientHeight / 2);
+			this.refreshWindow();
+			this.itemRecords.get(this.items[next].key)?.buttonEl.focus();
+		});
 		// Accessible name via a hidden span, NOT `aria-label`: Obsidian
 		// renders aria-label as a hover tooltip, and a tooltip over the rail
 		// is exactly what this plugin exists to replace.
@@ -660,6 +680,7 @@ export class GlideOutlineView {
 			// Narrow-pane adaptation: recompute widths when the host resizes.
 			this.hostResizeObserver = new win.ResizeObserver(() => {
 				this.applyResponsiveWidth();
+				this.refreshWindow();
 			});
 			this.hostResizeObserver.observe(hostEl);
 			// Card content boxes drive row heights. Card size changes do NOT
@@ -678,50 +699,36 @@ export class GlideOutlineView {
 
 	/** Keyed reconciliation — DOM nodes survive as long as heading identity does. */
 	setItems(items: readonly HeadingItem[], renderContext = this.renderContext): void {
-		this.renderContext = renderContext;
 		if (this.disposed) return;
 		const settings = this.getSettings();
-		const visible = items.filter((item) => settings.showLevels[item.level - 1]);
+		const visible = settings.showLevels.every(Boolean) ? items : items.filter((item) => settings.showLevels[item.level - 1]);
+		const style = JSON.stringify([settings.renderMarkdown, settings.levelIndent]);
+		const previous = this.items;
 		this.items = visible;
-		markColdStart("firstItemsSet"); // §十三
-
-		const nextKeys = new Set(visible.map((item) => item.key));
-		for (const [key, record] of this.itemRecords) {
-			if (!nextKeys.has(key)) {
-				record.cleanupRender?.();
-				this.cardResizeObserver?.unobserve(record.cardEl);
-				record.rowEl.remove();
-				this.itemRecords.delete(key);
-			}
+		// A positional change still replaces the model used for navigation.
+		if (style === this.modelStyle && renderContext === this.renderContext &&
+			visible.length === previous.length && visible.every((item, i) => {
+				const old = previous[i];
+				return item.key === old.key && item.displaySource === old.displaySource &&
+					item.level === old.level && item.text === old.text;
+			})) return;
+		this.modelStyle = style;
+		this.renderContext = renderContext;
+		markColdStart("firstItemsSet");
+		this.rowIndex.clear();
+		this.virtualMaxHeight = 0;
+		this.rows = null;
+		if (visible.length > 160) {
+			for (let i = 0; i < visible.length; i++) this.rowIndex.set(visible[i].key, i);
+			this.resetWindow();
 		}
-
-		let previousEl: HTMLElement | null = null;
-		for (const item of visible) {
-			let record = this.itemRecords.get(item.key);
-			if (!record) {
-				record = this.createItemRecord(item);
-				this.itemRecords.set(item.key, record);
-				this.cardResizeObserver?.observe(record.cardEl);
-			}
-			this.updateItemRecord(record, item);
-			// Keep DOM order aligned with model order with minimal moves.
-			const el = record.rowEl;
-			if (
-				el.parentElement !== this.listEl ||
-				el.previousElementSibling !== previousEl
-			) {
-				if (previousEl) {
-					previousEl.insertAdjacentElement("afterend", el);
-				} else {
-					this.listEl.insertAdjacentElement("afterbegin", el);
-				}
-			}
-			previousEl = el;
+		if (this.activeKey && !visible.some(item => item.key === this.activeKey)) this.activeKey = null;
+		const deepest = visible.reduce((level, item) => Math.max(level, item.level), 1);
+		if (deepest !== this.deepestVisibleLevel) {
+			this.deepestVisibleLevel = deepest;
+			this.applyResponsiveWidth();
 		}
-
-		if (this.activeKey && !nextKeys.has(this.activeKey)) {
-			this.activeKey = null;
-		}
+		this.renderWindow(true);
 
 		// §十三: the row list is now in the document — the first commit is
 		// the earliest instant anything of the outline is on screen.
@@ -729,11 +736,6 @@ export class GlideOutlineView {
 
 		// Empty state: hide the rail entirely when nothing is visible.
 		this.rootEl.classList.toggle("is-empty", visible.length === 0);
-		const deepest = visible.reduce((level, item) => Math.max(level, item.level), 1);
-		if (deepest !== this.deepestVisibleLevel) {
-			this.deepestVisibleLevel = deepest;
-			this.applyResponsiveWidth();
-		}
 		// §五.1: rows came and went — the cached scroll height is a lie now.
 		this.invalidateOverflowMetrics();
 		this.scheduleMeasure();
@@ -745,6 +747,117 @@ export class GlideOutlineView {
 		// §四: the list changed, so the active row's offset moved. Re-center
 		// it (retries until the queued measure pass gives it a real height).
 		this.requestActiveFollow("items-change");
+	}
+
+	private resetWindow(): void {
+		const s = this.getSettings();
+		const card = Math.round(s.baseFontSize * 1.45) + 2 * (s.card.paddingY + Number(s.card.border));
+		this.rows = new RowWindow(this.items.length, Math.max(MARKER_MIN_HIT_HEIGHT, card) + s.cardGap);
+		this.rows.move(this.windowOffset(), this.viewportEl.clientHeight || 740);
+	}
+
+	private windowOffset(): number {
+		return Math.max(0, this.viewportEl.scrollTop - (this.lastWrittenViewportPad || 0));
+	}
+
+	private refreshWindow(): void {
+		if (!this.rows || this.disposed || this.interactionState === "pressed") return;
+		if (!this.rows.move(this.windowOffset(), this.cachedClientHeight || this.viewportEl.clientHeight || 740)) return;
+		this.renderWindow(false);
+		this.updatePlayheadState();
+		this.handlers.onMetricsChanged?.();
+		this.scheduleMeasure();
+	}
+
+	private writeWindowPadding(): void {
+		const rows = this.rows;
+		if (!rows) return;
+		this.listEl.style.setProperty("--glide-before", rows.top(rows.start) + "px");
+		this.listEl.style.setProperty("--glide-after", (rows.top(rows.count) - rows.top(rows.end)) + "px");
+	}
+
+	private renderWindow(refresh: boolean): void {
+		const rows = this.rows;
+		if (refresh) this.listEl.classList.toggle("glide-outline-window", !!rows);
+		if (rows) this.writeWindowPadding();
+		const visible = rows ? this.items.slice(rows.start, rows.end) : this.items;
+		this.rendered = visible;
+		const nextKeys = new Set(visible.map((item) => item.key));
+		// Preserve keyboard focus without stretching the mounted range to
+		// include every row between the focused button and a distant scroll.
+		const focused = this.doc.activeElement;
+		let pinned: HTMLElement | null = null;
+		for (const [key, record] of this.itemRecords) {
+			if (!nextKeys.has(key)) {
+				const index = this.rowIndex.get(key);
+				if (rows && index !== undefined && record.rowEl.contains(focused)) {
+					pinned = record.rowEl;
+					pinned.classList.add("glide-outline-pinned");
+					pinned.style.setProperty("--glide-pin-top", rows.top(index) + "px");
+					if (refresh) this.updateItemRecord(record, this.items[index]);
+					continue;
+				}
+				record.cleanupRender?.();
+				this.cardResizeObserver?.unobserve(record.cardEl);
+				record.rowEl.remove();
+				this.itemRecords.delete(key);
+			}
+		}
+
+		let previousEl: HTMLElement | null = null;
+		if (pinned && pinned === this.listEl.firstElementChild) previousEl = pinned;
+		for (const item of visible) {
+			let record = this.itemRecords.get(item.key);
+			if (!record) {
+				record = this.createItemRecord(item);
+				this.itemRecords.set(item.key, record);
+				this.cardResizeObserver?.observe(record.cardEl);
+			}
+			if (refresh || !record.rowEl.parentElement) this.updateItemRecord(record, item);
+			if (rows && (refresh || !Number.isFinite(record.lastWrittenRowHeight))) {
+				// Reserve the measured or estimated space before first paint,
+				// so a refill near the end cannot clamp scrollTop.
+				const height = rows.height(this.rowIndex.get(item.key) ?? 0);
+				record.rowEl.style.setProperty("--glide-row-height", height + "px");
+				record.lastWrittenRowHeight = height;
+			}
+			if (item.key === this.activeKey && !record.buttonEl.hasAttribute("aria-current")) {
+				record.buttonEl.classList.add("is-active");
+				record.buttonEl.setAttribute("aria-current", "true");
+			}
+			// Keep DOM order aligned with model order with minimal moves.
+			const el = record.rowEl;
+			if (el.parentElement) el.classList.remove("glide-outline-pinned");
+			if (pinned && previousEl?.nextElementSibling === pinned) previousEl = pinned;
+			if (
+				el.parentElement !== this.listEl ||
+				el.previousElementSibling !== previousEl
+			) {
+				if (el.contains(focused) && el.parentElement === this.listEl) {
+					// Move siblings around the focused node, never detach it.
+					let preceding = el.previousElementSibling;
+					while (preceding && preceding !== previousEl) {
+						const sibling = preceding.previousElementSibling;
+						el.after(preceding);
+						preceding = sibling;
+					}
+				} else if (previousEl) {
+					previousEl.insertAdjacentElement("afterend", el);
+				} else {
+					this.listEl.insertAdjacentElement("afterbegin", el);
+				}
+			}
+			previousEl = el;
+		}
+	}
+
+	itemForKey(key: string): HeadingItem | undefined {
+		const index = this.rowIndex.get(key);
+		return index === undefined ? this.items.find(item => item.key === key) : this.items[index];
+	}
+
+	getRenderedCount(): number {
+		return this.rendered.length;
 	}
 
 	getItems(): readonly HeadingItem[] {
@@ -821,6 +934,7 @@ export class GlideOutlineView {
 		if (this.disposed) return;
 		const previous = this.interactionState;
 		this.interactionState = state;
+		if (previous === "pressed") this.refreshWindow();
 		if (previous === "collapsed" && state !== "collapsed") {
 			// Expansion and press both preserve the thumbnail's observed
 			// scroll position. Cancel the in-flight follow without jumping
@@ -897,6 +1011,11 @@ export class GlideOutlineView {
 		);
 
 		if (!remeasure) return;
+		if (this.rows) {
+			this.virtualMaxHeight = 0;
+			this.resetWindow();
+			this.renderWindow(false);
+		}
 		// Hierarchy staircase: per-item indent is (level - 1) × this step.
 		for (const record of this.itemRecords.values()) {
 			const level = Number(record.rowEl.dataset.level ?? "1");
@@ -978,6 +1097,9 @@ export class GlideOutlineView {
 		this.metricsScheduled = false;
 		for (const record of this.itemRecords.values()) record.cleanupRender?.();
 		this.itemRecords.clear();
+		this.rowIndex.clear();
+		this.rows = null;
+		this.rendered = [];
 		// §五: the playhead goes with the root; drop the references too so
 		// nothing can resurrect it against a detached tree.
 		this.playheadEl = null;
@@ -1045,14 +1167,14 @@ export class GlideOutlineView {
 		hTolerance = 9,
 		vTolerance = 5,
 		startIndex = 0,
-		endIndex = this.items.length - 1,
+		endIndex = this.rendered.length - 1,
 	): PointerEnvelope {
 		const railRect = rectFrom(this.hitZoneEl.getBoundingClientRect());
 		const items: PointerEnvelope["items"] = [];
 		const first = Math.max(0, startIndex);
-		const last = Math.min(this.items.length - 1, endIndex);
+		const last = Math.min(this.rendered.length - 1, endIndex);
 		for (let i = first; i <= last; i++) {
-			const item = this.items[i];
+			const item = this.rendered[i];
 			const record = this.itemRecords.get(item.key);
 			const markerRect = rectFrom(
 				record?.markerEl.getBoundingClientRect() ?? zeroRect(),
@@ -1247,7 +1369,10 @@ export class GlideOutlineView {
 		// actually changed get a style write. On a steady list this loop
 		// writes NOTHING, so a redundant measure pass costs one layout
 		// read sweep and zero invalidation.
-		let maxCardHeight = 0;
+		const rows = this.rows;
+		const anchor = rows?.indexAt(this.windowOffset()) ?? 0;
+		const before = rows?.top(anchor) ?? 0;
+		let maxCardHeight = rows ? this.virtualMaxHeight : 0;
 		let changed = false;
 		let writes = 0;
 		let skipped = 0;
@@ -1261,6 +1386,10 @@ export class GlideOutlineView {
 			maxCardHeight = Math.max(maxCardHeight, cardHeight);
 			const rowHeight =
 				Math.max(MARKER_MIN_HIT_HEIGHT, cardHeight) + s.cardGap;
+			if (rows) {
+				const index = this.rowIndex.get(record.rowEl.dataset.key ?? "");
+				if (index !== undefined) rows.measure(index, rowHeight);
+			}
 			if (record.lastWrittenRowHeight !== rowHeight) {
 				record.rowEl.style.setProperty(
 					"--glide-row-height",
@@ -1271,6 +1400,13 @@ export class GlideOutlineView {
 			} else {
 				skipped++;
 			}
+		}
+		if (rows) {
+			this.virtualMaxHeight = maxCardHeight;
+			if (writes > 0) this.writeWindowPadding();
+			const delta = rows.top(anchor) - before;
+			if (delta) this.viewportEl.scrollTop += delta;
+			this.refreshWindow();
 		}
 		if (writes > 0) this.perf?.count("measureRowsWriteCount", writes);
 		if (skipped > 0) {
@@ -1302,7 +1438,9 @@ export class GlideOutlineView {
 			// §四: row heights moved, so the active row's centred position
 			// moved too. This is also the pass that satisfies a follow
 			// deferred by setItems (rows finally have a real height).
-			this.requestActiveFollow("metrics-change");
+			if (!rows || writes > 0 || this.pendingActiveFollow !== null) {
+				this.requestActiveFollow("metrics-change");
+			}
 		}
 		// §六: row heights changed — spacers depend on first/last row height.
 		this.refreshCenterGeometry();
@@ -1876,8 +2014,15 @@ export class GlideOutlineView {
 	 */
 	private computeCenterTargetScrollTop(key: string): number {
 		const record = this.itemRecords.get(key);
-		if (!record) return Number.NaN;
-		const measured = this.measureActiveRow(record.rowEl);
+		const index = this.rowIndex.get(key);
+		const measured = record && !record.rowEl.classList.contains("glide-outline-pinned") ? this.measureActiveRow(record.rowEl) :
+			this.rows && index !== undefined ? {
+				rowTop: (this.lastWrittenViewportPad || 0) + this.rows.top(index),
+				rowHeight: this.rows.height(index),
+				clientHeight: this.viewportEl.clientHeight,
+				scrollHeight: this.viewportEl.scrollHeight,
+				source: "estimated" as const,
+			} : null;
 		if (measured === null) return Number.NaN;
 		// §四: the SAME number `refreshCenterGeometry()` drew the playhead
 		// from. Recomputing "clientHeight / 2" independently here is what
@@ -1946,7 +2091,7 @@ export class GlideOutlineView {
 	}): boolean {
 		if (this.disposed || this.activeKey === null) return false;
 		const record = this.itemRecords.get(this.activeKey);
-		if (!record) return false;
+		if (!record && !this.rows) return false;
 		const target = this.computeCenterTargetScrollTop(this.activeKey);
 		if (!Number.isFinite(target)) return false;
 		const viewport = this.viewportEl;
@@ -2182,7 +2327,7 @@ export class GlideOutlineView {
 			// Duck-typed instead of instanceof — safe in pop-out windows.
 			const target = event.target as Partial<Element> | null;
 			if (target?.closest?.("a")) return;
-			const current = this.items.find((candidate) => candidate.key === item.key);
+			const current = this.itemForKey(item.key);
 			if (current) this.handlers.onJump(current);
 		});
 

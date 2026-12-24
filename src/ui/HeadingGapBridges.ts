@@ -12,6 +12,7 @@ export function headingGap(a: Rect, b: Rect): Rect | null {
 /** Hover strips for the gaps between cards. They have no activation role. */
 export class HeadingGapBridges {
 	readonly el: HTMLElement;
+	private readonly positions: Rect[] = [];
 	private readonly nodes: HTMLElement[] = [];
 	private readonly dom: { createDiv: typeof createDiv };
 
@@ -35,24 +36,28 @@ export class HeadingGapBridges {
 				this.el.append(el);
 				this.nodes.push(el);
 			}
-			const geometry = {
-				"--glide-gap-left": gap.left - viewportLeft,
-				"--glide-gap-top": gap.top,
-				"--glide-gap-width": gap.right - gap.left,
-				"--glide-gap-height": gap.bottom - gap.top,
-			};
-			for (const [key, value] of Object.entries(geometry)) {
-				const text = `${value.toFixed(3)}px`;
-				if (el.style.getPropertyValue(key) !== text) el.style.setProperty(key, text);
-			}
+			// Compare numbers in JS. CSSOM reads and object/string creation for
+			// unchanged edges used to dominate fast sweeps.
+			const last = this.positions[count];
+			gap.left -= viewportLeft;
+			gap.right -= viewportLeft;
+			if (last?.left !== gap.left) el.style.setProperty("--glide-gap-left", gap.left.toFixed(3) + "px");
+			if (last?.top !== gap.top) el.style.setProperty("--glide-gap-top", gap.top.toFixed(3) + "px");
+			const width = gap.right - gap.left;
+			const height = gap.bottom - gap.top;
+			if (!last || last.right - last.left !== width) el.style.setProperty("--glide-gap-width", width.toFixed(3) + "px");
+			if (!last || last.bottom - last.top !== height) el.style.setProperty("--glide-gap-height", height.toFixed(3) + "px");
+			this.positions[count] = gap;
 			count++;
 		}
+		this.positions.length = count;
 		while (this.nodes.length > count) this.nodes.pop()?.remove();
 	}
 
 	clear(): void {
 		this.el.replaceChildren();
 		this.nodes.length = 0;
+		this.positions.length = 0;
 	}
 
 	dispose(): void {

@@ -434,8 +434,7 @@ describe("MagnificationController frame-budget hot paths (sections 6/7/9)", () =
 		expect(promotedBig).toBe(promotedSmall);
 		// Far rows never hold a layer hint even in a 1000-row list.
 		for (const i of [200, 500, 999]) {
-			expect(bigRows[i].classList.contains(MOTION_SCALE_CLASS)).toBe(false);
-			expect(bigRows[i].classList.contains(MOTION_SHIFT_CLASS)).toBe(false);
+			expect(bigView.getItemRecord(many[i].key)).toBeUndefined();
 		}
 	});
 
