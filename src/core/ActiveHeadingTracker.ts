@@ -1,7 +1,7 @@
 import type { MarkdownView } from "obsidian";
 import type { HeadingItem } from "../model/HeadingItem";
 import { activeHeadingIndex } from "../utils/activeHeadingIndex";
-import { matchPreviewHeadings } from "../utils/previewHeadings";
+import { indexPreviewHeadings, matchPreviewHeadings } from "../utils/previewHeadings";
 import { DisposableStore } from "../utils/disposable";
 import { EditorPositionAdapter } from "./EditorPositionAdapter";
 import type { CmViewLike } from "./EditorPositionAdapter";
@@ -138,6 +138,7 @@ export class ActiveHeadingTracker {
 	private readonly disposables = new DisposableStore();
 	private readonly win: Window & Pick<typeof window, "HTMLElement">;
 	private items: readonly HeadingItem[] = [];
+	private previewIndex?: ReturnType<typeof indexPreviewHeadings>;
 	private activeKey: string | null = null;
 	private source: ActiveHeadingSource = "viewport";
 	private jumpKey: string | null = null;
@@ -243,6 +244,7 @@ export class ActiveHeadingTracker {
 
 	setItems(items: readonly HeadingItem[]): void {
 		this.items = items;
+		this.previewIndex = undefined;
 		if (this.jumpKey && !items.some((item) => item.key === this.jumpKey)) {
 			this.releaseJump();
 		}
@@ -729,7 +731,8 @@ export class ActiveHeadingTracker {
 		if (!previewEl) return 0;
 		const rect = previewEl.getBoundingClientRect();
 		const activationY = rect.top + previewEl.clientHeight * ACTIVATION_RATIO;
-		const matches = matchPreviewHeadings(previewEl, this.items);
+		this.previewIndex ??= indexPreviewHeadings(this.items);
+		const matches = matchPreviewHeadings(previewEl, this.items, this.previewIndex);
 		if (matches.length === 0) return 0;
 		let active = -1;
 		for (const match of matches) {

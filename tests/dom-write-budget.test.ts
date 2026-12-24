@@ -262,7 +262,11 @@ describe("MagnificationController DOM write budget (sections 10/14/15)", () => {
 		expect(
 			bigRows[3].style.getPropertyValue("--glide-scale"),
 		).not.toBe("");
+		expect(bigRows.length).toBeLessThan(100);
 		for (const i of [200, 500, 999]) {
+			expect(view.getItemRecord(many[i].key)).toBeUndefined();
+		}
+		for (const i of [bigRows.length - 2, bigRows.length - 1]) {
 			expect(bigRows[i].style.getPropertyValue("--glide-scale")).toBe("");
 			expect(
 				bigRows[i].classList.contains(MOTION_SCALE_CLASS),

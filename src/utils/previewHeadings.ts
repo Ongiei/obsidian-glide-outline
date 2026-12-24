@@ -50,6 +50,26 @@ function previewHeadingText(element: HTMLElement): string {
 	);
 }
 
+/** Stable for one model snapshot. DOM occurrences remain live as the
+ * host mounts and unmounts sections during reading. */
+export function indexPreviewHeadings(items: readonly HeadingItem[]) {
+	// Model lookups: exact line → index, and (level::text) → ordered indices.
+	const byLine = new Map<number, number>();
+	const modelOccurrences = new Map<string, number[]>();
+	for (let i = 0; i < items.length; i++) {
+		if (!byLine.has(items[i].line)) byLine.set(items[i].line, i);
+		const base = `${items[i].level}::${items[i].text}`;
+		const list = modelOccurrences.get(base);
+		if (list) {
+			list.push(i);
+		} else {
+			modelOccurrences.set(base, [i]);
+		}
+	}
+
+	return { byLine, modelOccurrences };
+}
+
 /**
  * Match rendered Reading Mode heading elements against the heading model
  * (P0-4). Two strategies, per element:
@@ -68,25 +88,13 @@ function previewHeadingText(element: HTMLElement): string {
 export function matchPreviewHeadings(
 	previewEl: HTMLElement,
 	items: readonly HeadingItem[],
+	index = indexPreviewHeadings(items),
 ): PreviewHeadingMatch[] {
 	const elements = Array.from(
 		previewEl.querySelectorAll<HTMLElement>(HEADING_SELECTOR),
 	).filter((element) => !element.closest(EXCLUDED_ANCESTOR_SELECTOR));
 
-	// Model lookups: exact line → index, and (level::text) → ordered indices.
-	const byLine = new Map<number, number>();
-	const modelOccurrences = new Map<string, number[]>();
-	for (let i = 0; i < items.length; i++) {
-		if (!byLine.has(items[i].line)) byLine.set(items[i].line, i);
-		const base = `${items[i].level}::${items[i].text}`;
-		const list = modelOccurrences.get(base);
-		if (list) {
-			list.push(i);
-		} else {
-			modelOccurrences.set(base, [i]);
-		}
-	}
-
+	const { byLine, modelOccurrences } = index;
 	const domOccurrences = new Map<string, HTMLElement[]>();
 	for (const element of elements) {
 		const base = `${element.tagName.charAt(1)}::${previewHeadingText(element)}`;

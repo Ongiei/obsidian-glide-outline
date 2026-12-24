@@ -353,7 +353,7 @@ interface PressedHeadingState {
  */
 export class MagnificationController {
 	private readonly disposables = new DisposableStore();
-	private readonly win: Window & Pick<typeof window, "Node" | "HTMLElement">;
+	private readonly win: Window & Pick<typeof window, "Node" | "HTMLElement" | "DOMMatrixReadOnly">;
 	private cache: CachedItem[] = [];
 	/** O(1) element → cache index (anchor resolution, rebuild carry). */
 	private cacheIndexByEl = new Map<HTMLElement, number>();
@@ -461,6 +461,8 @@ export class MagnificationController {
 	/** §八 four-field pointer interaction state (replaces `pointerInside`). */
 	private pointer: PointerInteractionState = idlePointerState();
 	/** Timestamp base for the motion interpolation step (section 11). */
+	private revealUntil = 0;
+	private revealX = 0;
 	private lastMotionTime = Number.NaN;
 	// --- §四 three independent row windows (recomputed each frame) -----
 	/** Rows that may have scale > 1 (pointerY ± radius + 1). */
@@ -1236,7 +1238,7 @@ export class MagnificationController {
 		if (closestOwned(event.target, "a", this.ownsNode)) return;
 		const activation = resolveClickTarget(event.target, this.ownsNode);
 		if (!activation) return; // not on a real marker / card
-		const item = this.view.getItems().find((c) => c.key === activation.key);
+		const item = this.view.itemForKey(activation.key);
 		if (!item) return;
 		const targetEl = closestOwned(
 			event.target,
@@ -1297,7 +1299,7 @@ export class MagnificationController {
 			event.clientX <= r.right + ACTIVATION_RELEASE_TOLERANCE &&
 			event.clientY >= r.top - ACTIVATION_RELEASE_TOLERANCE &&
 			event.clientY <= r.bottom + ACTIVATION_RELEASE_TOLERANCE;
-		const item = this.view.getItems().find((c) => c.key === pressed.headingKey);
+		const item = this.view.itemForKey(pressed.headingKey);
 		if (inside && item) {
 			this.diagnostics?.recordPointerActivation({
 				headingKey: item.key,
@@ -1400,6 +1402,8 @@ export class MagnificationController {
 		// Pause in place so the collapsed markers and revealed labels
 		// refer to the same content offsets, including near the start.
 		this.view.setExpanded(expanded);
+		// Sample one shared CSS reveal transform until the 180 ms slide ends.
+		this.revealUntil = expanded ? this.win.performance.now() + 200 : 0;
 		this.view.setFollowEnabled(!expanded);
 		this.view.setInteractionState(state);
 		if (!expanded) {
@@ -1551,6 +1555,8 @@ export class MagnificationController {
 			this.rebuildEnvelope();
 		}
 
+		const revealMoved = this.syncRevealOffset(now, refreshEnvelope);
+
 		// Deferred window containment test — pure math on cached rects.
 		this.processWindowCheck();
 		if (measure && perf) {
@@ -1678,7 +1684,11 @@ export class MagnificationController {
 			? Math.min(MAX_MOTION_DT_MS, Math.max(0, now - this.lastMotionTime))
 			: DEFAULT_MOTION_DT_MS;
 		this.lastMotionTime = now;
-		const alpha = motionAlpha(dtMs);
+		// The solver and the row writer must use the same interpolation step.
+		// Keep a little more damping when precisely aiming at a card.
+		const speed = now - this.kinematics.lastSampleTime < 90
+			? Math.abs(this.kinematics.velocityY) : 0;
+		const alpha = motionAlpha(dtMs, this.snappedRow ? 32 : 26 - Math.min(8, speed / 150));
 		const dpr = this.win.devicePixelRatio || 1;
 
 		// §六: the cache is content-space, so the two moving inputs (the
@@ -2226,7 +2236,7 @@ export class MagnificationController {
 				);
 			}
 		}
-		if (this.pointerExpanded && (refreshEnvelope || writes > 0)) {
+		if (this.pointerExpanded && (refreshEnvelope || revealMoved || writes > 0)) {
 			this.gapBridges.update(this.envelope.items, this.viewportLeft);
 		}
 		// Keep the loop alive until every displayed value converged.
@@ -2245,7 +2255,7 @@ export class MagnificationController {
 				velocity: this.integrator.appliedVelocity, edgeStopReason: this.edgeIntent.lastStopReason });
 			if (this.interactionTrace.length > 300) this.interactionTrace.shift();
 		}
-		if (converging || this.aimSettling) this.schedule("motionConverging");
+		if (converging || this.aimSettling || this.revealUntil > 0) this.schedule("motionConverging");
 
 		if (measure && perf) {
 			// §四: close the frame; any small epilogue remainder lands in
@@ -2260,7 +2270,7 @@ export class MagnificationController {
 			// the DOM, either a row style or the scroller. A frame that
 			// wrote neither produced no visible change, whatever else it
 			// computed.
-			const didWork = writes > 0 || this.integrator.appliedVelocity !== 0;
+			const didWork = writes > 0 || revealMoved || this.integrator.appliedVelocity !== 0;
 			if (!didWork) {
 				perf.count("frameWithoutMotionOrIntentCount");
 				// The pathology is narrower still: the loop woke ITSELF,
@@ -3080,7 +3090,7 @@ export class MagnificationController {
 		for (let i = 0; i < children.length; i++) {
 			const el = children[i];
 			// Pop-out safe instanceof (P1-1).
-			if (!el.instanceOf(this.win.HTMLElement)) continue;
+			if (!el.instanceOf(this.win.HTMLElement) || el.classList.contains("glide-outline-pinned")) continue;
 			// Row rects are transform-free (only the inner motion element
 			// carries --glide-shift-y), so this measures the BASE center.
 			const rect = el.getBoundingClientRect();
@@ -3183,7 +3193,7 @@ export class MagnificationController {
 		if (this.cache.length === 0) {
 			// Degenerate pre-first-frame path (e.g. leave before any frame).
 			start = 0;
-			end = this.view.getItems().length - 1;
+			end = this.view.getRenderedCount() - 1;
 		}
 		// §六: remember what this envelope actually covers. Without it the
 		// cached rects silently stop describing the rows under the pointer
@@ -3212,9 +3222,9 @@ export class MagnificationController {
 		this.envelopeMotionScale.clear();
 		for (const item of this.envelope.items) {
 			const idx = this.cacheIndexByKey.get(item.key);
-			const state = idx !== undefined ? this.cache[idx]?.motion : undefined;
-			this.envelopeMotionShift.set(item.key, state?.displayedShift ?? 0);
-			this.envelopeMotionScale.set(item.key, state?.displayedScale ?? 1);
+			const state = idx !== undefined ? this.cache[idx] : undefined;
+			this.envelopeMotionShift.set(item.key, state && Number.isFinite(state.lastWrittenShift) ? state.lastWrittenShift : 0);
+			this.envelopeMotionScale.set(item.key, state && Number.isFinite(state.lastWrittenScale) ? state.lastWrittenScale : 1);
 		}
 		const rows = this.envelope.items.length;
 		this.perf?.addEnvelopeSample(rows);
@@ -3235,17 +3245,30 @@ export class MagnificationController {
 		);
 	}
 
-	/**
-	 * §十四 CachedVisualGeometry: advance the cached envelope rects by the
-	 * motion deltas (displayed shift + vertical scale growth around the
-	 * rect center) — pure math, zero getBoundingClientRect. Horizontal
-	 * scale growth is deliberately ignored: it only ever ENLARGES the real
-	 * card beyond the cached rect, and a pointer over that grown area is
-	 * over a real element, which element-level events already handle.
-	 */
+	/** All cards share the reveal transition. A new envelope already includes
+	 * the current offset. On later frames move only the cached card edges. */
+	private syncRevealOffset(now: number, rebuilt: boolean): boolean {
+		if (!this.revealUntil) return false;
+		const reveal = this.view.listEl.querySelector(".glide-outline-row:not(.glide-outline-pinned) .glide-outline-reveal");
+		const transform = reveal ? this.win.getComputedStyle(reveal).transform : "";
+		const x = transform && transform !== "none" ? new this.win.DOMMatrixReadOnly(transform).m41 : 0;
+		const dx = x - this.revealX;
+		this.revealX = x;
+		if (!x || now >= this.revealUntil) this.revealUntil = 0;
+		if (rebuilt || !dx) return false;
+		for (const item of this.envelope.items) {
+			item.cardRect.left += dx;
+			item.cardRect.right += dx;
+			Object.assign(item.bridgeRect, MagnificationController.buildBridge(item.markerRect, item.cardRect));
+		}
+		return true;
+	}
+
+	/** Match the quantized transforms actually painted, including shrinkage. */
 	private updateEnvelopeFromMotion(): void {
 		const items = this.envelope.items;
 		if (items.length === 0) return;
+		const leftAligned = this.getSettings().position === "left";
 		for (const item of items) {
 			const idx = this.cacheIndexByKey.get(item.key);
 			if (idx === undefined || !this.cache[idx]) {
@@ -3254,14 +3277,20 @@ export class MagnificationController {
 				this.envelopeDirty = true;
 				continue;
 			}
-			const state = this.cache[idx].motion;
+			const entry = this.cache[idx];
+			const shift = Number.isFinite(entry.lastWrittenShift) ? entry.lastWrittenShift : 0;
+			const scale = Number.isFinite(entry.lastWrittenScale) ? entry.lastWrittenScale : 1;
 			const prevShift = this.envelopeMotionShift.get(item.key) ?? 0;
 			const prevScale = this.envelopeMotionScale.get(item.key) ?? 1;
-			const dy = state.displayedShift - prevShift;
+			const dy = shift - prevShift;
 			const ratio =
-				prevScale > 0 ? state.displayedScale / prevScale : 1;
+				prevScale > 0 ? scale / prevScale : 1;
 			if (dy === 0 && ratio === 1) continue;
-			applyMotionDeltaToRect(item.markerRect, dy, ratio);
+			applyMotionDeltaToRect(item.markerRect, dy, 1);
+			const card = item.cardRect;
+			const width = (card.right - card.left) * ratio;
+			if (leftAligned) card.right = card.left + width;
+			else card.left = card.right - width;
 			applyMotionDeltaToRect(item.cardRect, dy, ratio);
 			const bridge = MagnificationController.buildBridge(
 				item.markerRect,
@@ -3271,8 +3300,8 @@ export class MagnificationController {
 			item.bridgeRect.top = bridge.top;
 			item.bridgeRect.right = bridge.right;
 			item.bridgeRect.bottom = bridge.bottom;
-			this.envelopeMotionShift.set(item.key, state.displayedShift);
-			this.envelopeMotionScale.set(item.key, state.displayedScale);
+			this.envelopeMotionShift.set(item.key, shift);
+			this.envelopeMotionScale.set(item.key, scale);
 		}
 	}
 

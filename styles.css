@@ -1061,3 +1061,17 @@
  height: var(--glide-gap-height);
  pointer-events: auto;
 }
+
+/* Keep unmounted rows in the scroll range without adding fake buttons. */
+:where([data-glide-outline-owner]) .glide-outline-list.glide-outline-window {
+	flex: none;
+	padding-block: var(--glide-before) var(--glide-after);
+	overflow-anchor: none;
+}
+:where([data-glide-outline-owner]) .glide-outline-window {
+	position: relative;
+}
+:where([data-glide-outline-owner]) .glide-outline-window .glide-outline-pinned {
+	position: absolute;
+	inset: var(--glide-pin-top) 0 auto;
+}

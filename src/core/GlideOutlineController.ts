@@ -78,6 +78,7 @@ export class GlideOutlineController {
 	private contextMode: string;
 	private appliedSettings: ReturnType<typeof settingsImpact>;
 	private disposed = false;
+	private editFrame = 0;
 	private unsubscribeEditorUpdates: (() => void) | null = null;
 	/** In-flight editor jump correction; a new jump cancels the old one. */
 	private corrector: ScrollCorrector | null = null;
@@ -174,7 +175,21 @@ export class GlideOutlineController {
 		if (this.disposed) return;
 		if (info !== this.view && editor !== this.view.editor) return;
 		this.cancelPendingJump();
-		this.refreshFromEditor();
+		// Coalesce bursts (IME, paste, multi-cursor edits) before reading
+		// the full document. A matching cache snapshot supersedes the frame.
+		const win = this.view.contentEl.ownerDocument.defaultView;
+		if (!win) return this.refreshFromEditor();
+		if (this.editFrame) return;
+		const path = this.view.file?.path;
+		this.editFrame = win.requestAnimationFrame(() => {
+			this.editFrame = 0;
+			if (path === this.view.file?.path && this.view.getMode() !== "preview") this.refreshFromEditor();
+		});
+	}
+
+	private cancelEditFrame(): void {
+		if (this.editFrame) this.view.contentEl.ownerDocument.defaultView?.cancelAnimationFrame(this.editFrame);
+		this.editFrame = 0;
 	}
 
 	handleMetadataChanged(file: TFile, data?: string): void {
@@ -184,6 +199,7 @@ export class GlideOutlineController {
 		// only when it describes the editor's current document snapshot.
 		if (data !== undefined && this.view.getMode() !== "preview" &&
 			data !== this.view.editor.getValue()) return;
+		if (data !== undefined) this.cancelEditFrame();
 		this.refreshFromCache();
 	}
 
@@ -194,6 +210,7 @@ export class GlideOutlineController {
 		const mode = this.view.getMode();
 		if (path !== this.contextPath || mode !== this.contextMode) {
 			this.cancelPendingJump();
+			this.cancelEditFrame();
 			this.tracker.resetContext();
 			this.restorePreviewTabindexes();
 			this.contextPath = path;
@@ -227,6 +244,7 @@ export class GlideOutlineController {
 	dispose(): void {
 		if (this.disposed) return;
 		this.disposed = true;
+		this.cancelEditFrame();
 		this.cancelPendingJump();
 		this.unsubscribeEditorUpdates?.();
 		this.unsubscribeEditorUpdates = null;
@@ -313,6 +331,13 @@ export class GlideOutlineController {
 
 	private jumpTo(item: HeadingItem): void {
 		if (this.disposed) return;
+		if (this.editFrame) {
+			this.cancelEditFrame();
+			this.refreshFromEditor();
+			const current = this.items.find(candidate => candidate.key === item.key);
+			if (!current) return;
+			item = current;
+		}
 		this.cancelPendingJump();
 		// Motion is always full — smooth jumps everywhere.
 		const behavior: ScrollBehavior = FULL_MOTION_STATE.smoothJump

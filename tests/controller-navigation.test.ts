@@ -89,6 +89,18 @@ describe("controller navigation sessions", () => {
 		vi.useRealTimers();
 	});
 
+	it("coalesces editor reads and cancels a pending read when changing files", () => {
+		const read = vi.spyOn(fixture.view.editor, "getValue");
+		for (let i = 0; i < 12; i++) fixture.controller.handleEditorChange(fixture.view.editor, fixture.view);
+		vi.advanceTimersByTime(17);
+		expect(read).toHaveBeenCalledTimes(1);
+		fixture.controller.handleEditorChange(fixture.view.editor, fixture.view);
+		if (fixture.view.file) fixture.view.file.path = "other.md";
+		fixture.controller.handleContextChange();
+		vi.advanceTimersByTime(32);
+		expect(read).toHaveBeenCalledTimes(1);
+	});
+
 	it("still corrects an uninterrupted jump", () => {
 		fixture.jump();
 		expect(fixture.scrollTo).toHaveBeenCalledWith({ top: 988, behavior: "smooth" });
