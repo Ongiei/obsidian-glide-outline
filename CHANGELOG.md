@@ -2,6 +2,12 @@
 
 All notable changes to Glide Outline will be documented in this file.
 
+## 0.1.11 — faster long outlines and smoother pointer tracking
+
+- Render only nearby rows in long outlines while keeping keyboard focus and navigation available across the full document.
+- Adapt magnification to pointer speed and keep hover areas aligned while headings slide and scale.
+- Skip row updates when only line numbers change, combine rapid edits and reuse heading lookups in Reading View.
+
 ## 0.1.10 — stable hover and verified release files
 
 - Keep pointer hover on the outline across the small gaps between heading cards, avoiding repeated editor hover transitions.
